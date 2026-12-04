@@ -34,6 +34,8 @@
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFunctions>
 
+#include <memory>
+
 #include "imagebuilders.h"
 
 //***************************************************************************************
@@ -314,8 +316,9 @@ TImageP ImageRasterizer::build(int imFlags, void *extData) {
                 m_cameraDPI, vi->getPalette(), m_antiAliasing,
                 Preferences::instance()->getShow0ThickLines());
 
+        std::unique_ptr<QOpenGLFramebufferObject> temporaryFramebuffer;
         QOpenGLFramebufferObject *framebuffer =
-            TVectorRasterizer::getFramebuffer(size);
+            TVectorRasterizer::getFramebuffer(size, temporaryFramebuffer);
         if (!framebuffer) return TRasterImageP();
 
         GLint oldFramebuffer = 0;

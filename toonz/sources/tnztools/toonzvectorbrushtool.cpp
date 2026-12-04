@@ -66,6 +66,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <limits>
+#include <memory>
 
 using namespace ToolUtils;
 
@@ -1895,8 +1896,9 @@ void ToonzVectorBrushTool::draw() {
       return;
     }
 
+    std::unique_ptr<QOpenGLFramebufferObject> temporaryFramebuffer;
     QOpenGLFramebufferObject *framebuffer =
-        TVectorRasterizer::getFramebuffer(size);
+        TVectorRasterizer::getFramebuffer(size, temporaryFramebuffer);
     if (!framebuffer) {
       tglDraw(renderData, stroke);
       return;

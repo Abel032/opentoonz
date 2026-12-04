@@ -14,6 +14,8 @@
 
 namespace {
 
+constexpr size_t kMaxCachedFramebufferPixels = 8u * 1024u * 1024u;
+
 class OpenGLStateGuard {
   GLint m_matrixMode;
 
@@ -51,7 +53,9 @@ public:
 
   ~ContextFramebufferCache() override { cleanup(); }
 
-  QOpenGLFramebufferObject *get(const TDimension &requiredSize) {
+  QOpenGLFramebufferObject *get(
+      const TDimension &requiredSize,
+      std::unique_ptr<QOpenGLFramebufferObject> &temporaryFramebuffer) {
     if (requiredSize.lx <= 0 || requiredSize.ly <= 0) return nullptr;
 
     GLint maxTextureSize = 0;
@@ -60,6 +64,19 @@ public:
         requiredSize.ly > maxTextureSize) {
       qWarning("Vector rasterization exceeds the framebuffer texture limit.");
       return nullptr;
+    }
+
+    const size_t requiredPixels =
+        static_cast<size_t>(requiredSize.lx) * requiredSize.ly;
+    if (requiredPixels > kMaxCachedFramebufferPixels) {
+      temporaryFramebuffer.reset(
+          new QOpenGLFramebufferObject(requiredSize.lx, requiredSize.ly));
+      if (!temporaryFramebuffer->isValid()) {
+        qWarning("Unable to create vector rasterization framebuffer.");
+        temporaryFramebuffer.reset();
+        return nullptr;
+      }
+      return temporaryFramebuffer.get();
     }
 
     if (m_framebuffer && m_framebuffer->width() >= requiredSize.lx &&
@@ -73,8 +90,12 @@ public:
       const int growth = std::max(512, current / 4);
       return std::min(maxTextureSize, std::max(requested, current + growth));
     };
-    const int width  = grow(currentWidth, requiredSize.lx);
-    const int height = grow(currentHeight, requiredSize.ly);
+    int width  = grow(currentWidth, requiredSize.lx);
+    int height = grow(currentHeight, requiredSize.ly);
+    if (static_cast<size_t>(width) * height > kMaxCachedFramebufferPixels) {
+      width  = requiredSize.lx;
+      height = requiredSize.ly;
+    }
 
     std::unique_ptr<QOpenGLFramebufferObject> framebuffer(
         new QOpenGLFramebufferObject(width, height));
@@ -172,9 +193,10 @@ TVectorRenderData TVectorRasterizer::makeProductionRenderData(
 }
 
 QOpenGLFramebufferObject *TVectorRasterizer::getFramebuffer(
-    const TDimension &requiredSize) {
+    const TDimension &requiredSize,
+    std::unique_ptr<QOpenGLFramebufferObject> &temporaryFramebuffer) {
   ContextFramebufferCache *cache = framebufferCacheForCurrentContext();
-  return cache ? cache->get(requiredSize) : nullptr;
+  return cache ? cache->get(requiredSize, temporaryFramebuffer) : nullptr;
 }
 
 void TVectorRasterizer::renderToCurrentFramebuffer(

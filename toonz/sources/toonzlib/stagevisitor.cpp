@@ -1301,10 +1301,15 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
       TXshSimpleLevel::m_rasterizePli;
   bool premultiplied = tlvFlag || rasterizedPli;
   const bool sourcePremultiplied = premultiplied;
+  constexpr size_t maxCachedOnionSkinPixels = 4u * 1024u * 1024u;
   static std::vector<char>
       matteChan;  // Wtf this is criminal. Although probably this
                   // stuff is used only in the main thread... hmmm....
   static std::vector<TPixel32> premultipliedPixels;
+  std::vector<char> temporaryMatteChan;
+  std::vector<TPixel32> temporaryPremultipliedPixels;
+  char *matteBuffer             = nullptr;
+  TPixel32 *premultipliedBuffer = nullptr;
   TRaster32P r = (TRaster32P)ri->getRaster();
   r->lock();
 
@@ -1315,27 +1320,37 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
             : 0.5 - 0.45 *
                         (1 - 1 /
                                  (1 + 0.15 * abs(player.m_onionSkinDistance)));
-    const int pixelCount = r->getLx() * r->getLy();
+    const size_t pixelCount =
+        static_cast<size_t>(r->getLx()) * r->getLy();
     if (sourcePremultiplied) {
-      if ((int)premultipliedPixels.size() < pixelCount)
-        premultipliedPixels.resize(pixelCount);
-    } else if ((int)matteChan.size() < pixelCount)
-      matteChan.resize(pixelCount);
+      std::vector<TPixel32> &buffer =
+          pixelCount <= maxCachedOnionSkinPixels
+              ? premultipliedPixels
+              : temporaryPremultipliedPixels;
+      if (buffer.size() < pixelCount) buffer.resize(pixelCount);
+      premultipliedBuffer = buffer.data();
+    } else {
+      std::vector<char> &buffer = pixelCount <= maxCachedOnionSkinPixels
+                                      ? matteChan
+                                      : temporaryMatteChan;
+      if (buffer.size() < pixelCount) buffer.resize(pixelCount);
+      matteBuffer = buffer.data();
+    }
 
-    int k = 0;
+    size_t k = 0;
     for (int y = 0; y < r->getLy(); ++y) {
       TPixel32 *pix    = r->pixels(y);
       TPixel32 *endPix = pix + r->getLx();
 
       while (pix < endPix) {
         if (sourcePremultiplied) {
-          premultipliedPixels[k++] = *pix;
+          premultipliedBuffer[k++] = *pix;
           pix->r                  = (int)(pix->r * opacity);
           pix->g                  = (int)(pix->g * opacity);
           pix->b                  = (int)(pix->b * opacity);
           pix->m                  = (int)(pix->m * opacity);
         } else {
-          matteChan[k++] = pix->m;
+          matteBuffer[k++] = pix->m;
           pix->m         = (int)(pix->m * opacity);
         }
         pix++;
@@ -1355,16 +1370,16 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
   glPopAttrib();
 
   if (c_noOnionSkin != player.m_onionSkinDistance) {
-    int k = 0;
+    size_t k = 0;
     for (int y = 0; y < r->getLy(); ++y) {
       TPixel32 *pix    = r->pixels(y);
       TPixel32 *endPix = pix + r->getLx();
 
       while (pix < endPix) {
         if (sourcePremultiplied)
-          *pix++ = premultipliedPixels[k++];
+          *pix++ = premultipliedBuffer[k++];
         else
-          pix++->m = matteChan[k++];
+          pix++->m = matteBuffer[k++];
       }
     }
   }

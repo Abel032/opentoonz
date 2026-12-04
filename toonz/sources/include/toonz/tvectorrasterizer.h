@@ -7,6 +7,7 @@
 #include "tvectorrenderdata.h"
 
 #include <functional>
+#include <memory>
 
 #undef DVAPI
 #undef DVVAR
@@ -36,7 +37,8 @@ public:
 
   // Returns a grow-only framebuffer owned by the current OpenGL context.
   static QOpenGLFramebufferObject *getFramebuffer(
-      const TDimension &requiredSize);
+      const TDimension &requiredSize,
+      std::unique_ptr<QOpenGLFramebufferObject> &temporaryFramebuffer);
 
   // The target framebuffer must be bound; GL and matrix state are restored.
   static void renderToCurrentFramebuffer(
