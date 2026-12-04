@@ -15,7 +15,6 @@
 
 #include "tgl.h"
 #include "tvectorgl.h"
-#include "tofflinegl.h"
 
 #include "timagecache.h"
 
@@ -28,21 +27,18 @@
 #include "toonz/stage.h"
 #include "toonz/tcamera.h"
 #include "toonz/preferences.h"
+#include "toonz/tvectorrasterizer.h"
 
 // Qt includes
-#include <QImage>
-#include <QThread>
 #include <QOpenGLContext>
-#include <QOffscreenSurface>
 #include <QOpenGLFramebufferObject>
+#include <QOpenGLFunctions>
 
 #include "imagebuilders.h"
 
 //***************************************************************************************
 //    Global stuff
 //***************************************************************************************
-
-extern TOfflineGL *currentOfflineGL;
 
 //***************************************************************************************
 //    ImageLoader  implementation
@@ -306,98 +302,48 @@ TImageP ImageRasterizer::build(int imFlags, void *extData) {
   if (img) {
     TVectorImageP vi = img;
     if (vi) {
-      TRectD bbox = vi->getBBox();
-      m_cameraDPI       = data->m_cameraDPI;
+      m_cameraDPI = data->m_cameraDPI;
+      const TRectD bbox =
+          TVectorRasterizer::getPixelBounds(vi->getBBox(), m_cameraDPI);
+      const TDimension size = TVectorRasterizer::getRasterSize(bbox);
 
-      double sx, sy;
-      sx           = m_cameraDPI.x / Stage::inch;
-      sy           = m_cameraDPI.y / Stage::inch;
-      bbox.x0     = std::floor(bbox.x0 * sx);
-      bbox.y0     = std::floor(bbox.y0 * sy);
-      bbox.x1     = std::ceil(bbox.x1 * sx);
-      bbox.y1     = std::ceil(bbox.y1 * sy);
+      if (size.lx > 0 && size.ly > 0) {
+        m_antiAliasing = Preferences::instance()->getRasterizeAntialias();
+        const TVectorRenderData renderData =
+            TVectorRasterizer::makeProductionRenderData(
+                m_cameraDPI, vi->getPalette(), m_antiAliasing,
+                Preferences::instance()->getShow0ThickLines());
 
-      bbox.x1 += static_cast<int>(std::ceil(bbox.x1 - bbox.x0)) % 2;
-      bbox.y1 += static_cast<int>(std::ceil(bbox.y1 - bbox.y0)) % 2;
+        QOpenGLFramebufferObject *framebuffer =
+            TVectorRasterizer::getFramebuffer(size);
+        if (!framebuffer) return TRasterImageP();
 
-      if (!bbox.isEmpty()) {
-          m_antiAliasing = Preferences::instance()->getRasterizeAntialias();
-          TDimension d(bbox.getLx(),bbox.getLy());
-          TVectorRenderData rd(TVectorRenderData::ProductionSettings(),
-                               TScale(sx,sy),
-              TRect(), vi->getPalette());
-          rd.m_antiAliasing = m_antiAliasing;
-          rd.m_show0ThickStrokes = Preferences::instance()->getShow0ThickLines();
+        GLint oldFramebuffer = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFramebuffer);
+        if (!framebuffer->bind()) {
+          qWarning("Unable to bind vector rasterization framebuffer.");
+          return TRasterImageP();
+        }
 
-          //Is this too slow?
-          {
-            QSurfaceFormat format;
-            format.setProfile(QSurfaceFormat::CompatibilityProfile);
+        TVectorRasterizer::renderToCurrentFramebuffer(bbox, size, [&]() {
+          tglDraw(renderData, vi.getPointer());
+        });
+        glFlush();
 
-            static QOffscreenSurface *surface = nullptr;
-            if (!surface) {
-              surface = new QOffscreenSurface();
-              surface->setFormat(format);
-              surface->create();
-            }
+        TRaster32P raster(size);
+        glReadPixels(0, 0, size.lx, size.ly, GL_BGRA, GL_UNSIGNED_BYTE,
+                     raster->getRawData());
+        framebuffer->release();
+        QOpenGLContext::currentContext()->functions()->glBindFramebuffer(
+            GL_FRAMEBUFFER, oldFramebuffer);
+        assert(glGetError() == 0);
 
-            TRaster32P ras(d);
+        TRasterImageP rasterImage(raster);
+        const int offsetX = static_cast<int>(bbox.x1) - size.lx / 2;
+        const int offsetY = static_cast<int>(bbox.y1) - size.ly / 2;
+        rasterImage->setOffset(TPoint(offsetX, offsetY));
 
-            glPushAttrib(GL_ALL_ATTRIB_BITS);
-            glMatrixMode(GL_MODELVIEW), glPushMatrix();
-            glMatrixMode(GL_PROJECTION), glPushMatrix();
-            {
-              static std::unique_ptr<QOpenGLFramebufferObject> fb;
-              static int lastLx = 0, lastLy = 0;
-              static bool bboxChanged;
-
-              if (!fb || d.lx != lastLx || d.ly != lastLy) {
-                bboxChanged = true;
-              }
-              if (bboxChanged){
-                fb.reset(new QOpenGLFramebufferObject(d.lx, d.ly));
-                lastLx = d.lx;
-                lastLy = d.ly;
-              }
-              fb->bind();
-
-              if (bboxChanged) {
-                glViewport(0, 0, d.lx, d.ly);
-                glClearColor(0, 0, 0, 0);
-                glClear(GL_COLOR_BUFFER_BIT);
-
-                glMatrixMode(GL_PROJECTION);
-                glLoadIdentity();
-                gluOrtho2D(bbox.x0, bbox.x1, bbox.y0, bbox.y1);
-
-                glMatrixMode(GL_MODELVIEW);
-                glLoadIdentity();
-              }
-              
-              tglDraw(rd, vi.getPointer());
-
-              glFlush();
-
-              glReadPixels(0, 0, d.lx, d.ly, GL_BGRA, GL_UNSIGNED_BYTE,
-                           ras->getRawData());
-
-              fb->release();
-            }
-            glMatrixMode(GL_MODELVIEW), glPopMatrix();
-            glMatrixMode(GL_PROJECTION), glPopMatrix();
-
-            glPopAttrib();
-
-            TRasterImageP ri = TRasterImageP(ras);
-
-            int offsetX      = bbox.x1 - (d.lx / 2);
-            int offsetY      = bbox.y1 - (d.ly / 2);
-            ri->setOffset(TPoint(offsetX, offsetY));
-
-            assert(glGetError() == 0);
-
-            return ri;
-          }
+        return rasterImage;
       }
     }
   }

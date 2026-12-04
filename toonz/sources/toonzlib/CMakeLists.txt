@@ -144,6 +144,7 @@ set(HEADERS
     ../include/toonz/ttilesaver.h
     ../include/toonz/ttileset.h
     ../include/toonz/tvectorimageutils.h
+    ../include/toonz/tvectorrasterizer.h
     ../include/toonz/txshcell.h
     ../include/toonz/txshchildlevel.h
     ../include/toonz/txshcolumn.h
@@ -193,6 +194,7 @@ set(SOURCES
     iknode.cpp
     ikskeleton.cpp
     imagebuilders.cpp
+    tvectorrasterizer.cpp
     imagelocation.cpp
     imagemanager.cpp
     imagepainter.cpp
