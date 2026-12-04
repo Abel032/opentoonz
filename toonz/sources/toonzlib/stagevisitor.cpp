@@ -1296,10 +1296,15 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
       m_paletteHasChanged)  // o.o! Raster images here - should never be
     assert(false);          // dealing with tlv stuff!
 
-  bool premultiplied = tlvFlag;  // xD
+  const bool rasterizedPli =
+      player.m_sl && player.m_sl->getType() == PLI_XSHLEVEL &&
+      TXshSimpleLevel::m_rasterizePli;
+  bool premultiplied = tlvFlag || rasterizedPli;
+  const bool sourcePremultiplied = premultiplied;
   static std::vector<char>
       matteChan;  // Wtf this is criminal. Although probably this
                   // stuff is used only in the main thread... hmmm....
+  static std::vector<TPixel32> premultipliedPixels;
   TRaster32P r = (TRaster32P)ri->getRaster();
   r->lock();
 
@@ -1310,8 +1315,12 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
             : 0.5 - 0.45 *
                         (1 - 1 /
                                  (1 + 0.15 * abs(player.m_onionSkinDistance)));
-    if ((int)matteChan.size() < r->getLx() * r->getLy())
-      matteChan.resize(r->getLx() * r->getLy());
+    const int pixelCount = r->getLx() * r->getLy();
+    if (sourcePremultiplied) {
+      if ((int)premultipliedPixels.size() < pixelCount)
+        premultipliedPixels.resize(pixelCount);
+    } else if ((int)matteChan.size() < pixelCount)
+      matteChan.resize(pixelCount);
 
     int k = 0;
     for (int y = 0; y < r->getLy(); ++y) {
@@ -1319,13 +1328,19 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
       TPixel32 *endPix = pix + r->getLx();
 
       while (pix < endPix) {
-        matteChan[k++] = pix->m;
-        pix->m         = (int)(pix->m * opacity);
+        if (sourcePremultiplied) {
+          premultipliedPixels[k++] = *pix;
+          pix->r                  = (int)(pix->r * opacity);
+          pix->g                  = (int)(pix->g * opacity);
+          pix->b                  = (int)(pix->b * opacity);
+          pix->m                  = (int)(pix->m * opacity);
+        } else {
+          matteChan[k++] = pix->m;
+          pix->m         = (int)(pix->m * opacity);
+        }
         pix++;
       }
     }
-
-    premultiplied = false;  // pfff
   }
 
   TAffine aff = player.m_dpiAff;
@@ -1345,7 +1360,12 @@ void OpenGlPainter::onRasterImage(TRasterImage *ri,
       TPixel32 *pix    = r->pixels(y);
       TPixel32 *endPix = pix + r->getLx();
 
-      while (pix < endPix) pix++->m = matteChan[k++];
+      while (pix < endPix) {
+        if (sourcePremultiplied)
+          *pix++ = premultipliedPixels[k++];
+        else
+          pix++->m = matteChan[k++];
+      }
     }
   }
 

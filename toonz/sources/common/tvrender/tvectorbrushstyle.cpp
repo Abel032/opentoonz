@@ -141,7 +141,7 @@ void VectorBrushProp::draw(const TVectorRenderData &rd) {
 
         // Draw the outline
         colorStyle.setMainColor(brushStyle->getMainColor());
-        colorStyle.drawRegion(0, false, m_regionOutlines[r]);
+        colorStyle.drawRegion(0, rd.m_antiAliasing, m_regionOutlines[r]);
       }
     }
 
@@ -153,8 +153,10 @@ void VectorBrushProp::draw(const TVectorRenderData &rd) {
       if (!brushStyle) continue;
 
       colorStyle.setMainColor(brushStyle->getMainColor());
-      colorStyle.drawStroke(0, &m_strokeOutlines[t],
-                            brushStroke);  // brushStroke unused but requested
+      if (rd.m_antiAliasing)
+        colorStyle.drawStroke(0, &m_strokeOutlines[t], brushStroke);
+      else
+        colorStyle.drawAliasedStroke(0, &m_strokeOutlines[t], brushStroke);
     }
   }
 
