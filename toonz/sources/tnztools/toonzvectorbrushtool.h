@@ -199,6 +199,8 @@ protected:
   typedef std::vector<TStroke *> StrokeList;
   void deleteStrokes(StrokeList &strokes);
   void copyStrokes(StrokeList &dst, const StrokeList &src);
+  TStroke *makeStrokeFromTrack(const StrokeGenerator &source, double error,
+                               bool isFinal) const;
 
   void snap(const TPointD &pos, bool snapEnabled, bool withSelfSnap = false);
 

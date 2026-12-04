@@ -234,7 +234,8 @@ TInputManager::TInputManager():
   m_tracks(1),
   m_hovers(1),
   m_started(),
-  drawPreview()
+  drawPreview(),
+  drawPreviewAntialias(true)
 { }
 
 
@@ -604,7 +605,8 @@ TInputManager::draw() {
   if (drawPreview) {
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     tglEnableBlending();
-    tglEnableLineSmooth(true, 1.0);
+    glLineWidth(1.0);
+    tglEnableLineSmooth(drawPreviewAntialias, 1.0);
     double pixelSize = sqrt(tglGetPixelSize2());
     double colorBlack[4] = { 0.0, 0.0, 0.0, 0.5 };
     double colorWhite[4] = { 1.0, 1.0, 1.0, 0.5 };

@@ -153,6 +153,7 @@ private:
 public:
   TInputState state;
   bool drawPreview;
+  bool drawPreviewAntialias;
 
 
 public:

@@ -23,18 +23,20 @@
 #include "toonz/tobjecthandle.h"
 #include "toonz/txsheethandle.h"
 #include "toonz/txshlevelhandle.h"
+#include "toonz/txshsimplelevel.h"
 #include "toonz/tframehandle.h"
 #include "toonz/tcolumnhandle.h"
 #include "toonz/txsheet.h"
 #include "toonz/tstageobject.h"
+#include "toonz/tstageobjecttree.h"
 #include "toonz/tstageobjectspline.h"
 #include "toonz/rasterstrokegenerator.h"
 #include "toonz/ttileset.h"
-#include "toonz/txshsimplelevel.h"
 #include "toonz/toonzimageutils.h"
 #include "toonz/palettecontroller.h"
 #include "toonz/stage2.h"
 #include "toonz/preferences.h"
+#include "toonz/tvectorrasterizer.h"
 #include "toonz/tonionskinmaskhandle.h"
 #include "toonz/tscenehandle.h"
 #include "toonz/toonzscene.h"
@@ -49,6 +51,8 @@
 #include "tvectorbrushstyle.h"
 #include "tsimplecolorstyles.h"
 #include "tvectorimage.h"
+#include "tvectorrenderdata.h"
+#include "tvectorgl.h"
 #include "tenv.h"
 #include "tregion.h"
 #include "tinbetween.h"
@@ -58,6 +62,9 @@
 
 // Qt includes
 #include <QPainter>
+#include <QOpenGLFramebufferObject>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <limits>
 
 using namespace ToolUtils;
@@ -696,6 +703,17 @@ double computeThickness(double pressure, const TDoublePairProperty &property,
   return (thick0 + (thick1 - thick0) * t) * 0.5;  
 }
 
+double cameraPixelLengthToStage(double length, double cameraDpi) {
+  return length * Stage::inch / cameraDpi;
+}
+
+bool isRasterizedVectorBrushTarget(TTool::Application *app) {
+  if (!TXshSimpleLevel::m_rasterizePli || !app) return false;
+  const auto *frame  = app->getCurrentFrame();
+  const auto *object = app->getCurrentObject();
+  return frame && object && frame->isEditingScene() && !object->isSpline();
+}
+
 }  // namespace
 
 //===================================================================
@@ -962,7 +980,7 @@ void ToonzVectorBrushTool::inputMouseMove(
 
   } locals = {this};
 
-  const double pixelToStage = Stage::inch / m_cameraDpi;
+  const double pixelToStage = cameraPixelLengthToStage(1.0, m_cameraDpi);
   TPointD halfThick(m_maxThick * 0.5 * pixelToStage,
                     m_maxThick * 0.5 * pixelToStage);
   TRectD invalidateRect(m_brushPos - halfThick, m_brushPos + halfThick);
@@ -1013,6 +1031,54 @@ void ToonzVectorBrushTool::copyStrokes(StrokeList &dst, const StrokeList &src) {
   dst.reserve(src.size());
   for(StrokeList::const_iterator i = src.begin(); i != src.end(); ++i)
     dst.push_back(new TStroke(**i));
+}
+
+TStroke *ToonzVectorBrushTool::makeStrokeFromTrack(
+    const StrokeGenerator &source, double error, bool isFinal) const {
+  StrokeGenerator track(source);
+  track.filterPoints();
+  if (track.isEmpty()) return nullptr;
+
+  TStroke *stroke = track.makeStroke(error);
+  if (!stroke) return nullptr;
+
+  bool isClickStamp = false;
+  // Only committed Trail clicks are promoted from a dot to a directional stamp.
+  if (isFinal && m_trailCanStamp && !m_frameRange.getIndex() &&
+      stroke->getLength() == 0.0) {
+    std::vector<TThickPoint> points;
+    stroke->getControlPoints(points);
+    std::array<TThickPoint, 5> carrier;
+    if (TrailStamp::makeClickCarrier(points, carrier)) {
+      stroke->reshape(carrier.data(), int(carrier.size()));
+      // Closing the carrier would remove its directional extent.
+      track.setLoop(false);
+      isClickStamp = true;
+    }
+  }
+
+  stroke->setStyle(m_styleId);
+  TStroke::OutlineOptions &options = stroke->outlineOptions();
+  options.m_capStyle   = m_capStyle.getIndex();
+  options.m_joinStyle  = m_joinStyle.getIndex();
+  options.m_miterUpper = m_miterJoinLimit.getValue();
+  if (m_trailSelection.active) {
+    options.m_patternFrameOffset = m_trailSelection.offset;
+    options.m_patternFrameStep   = m_trailSelection.step;
+  }
+
+  if (stroke->getControlPointCount() == 3 &&
+      stroke->getControlPoint(0) != stroke->getControlPoint(2))
+    // Keep generated one-chunk strokes distinct from tape-tool strokes.
+    stroke->insertControlPoints(0.5);
+
+  if (isFinal && !isClickStamp) {
+    if ((!m_frameRange.getIndex() || autoCloseEnabled()) && track.getLoop())
+      stroke->setSelfLoop(true);
+    if (autoCloseEnabled()) closeOpenStroke(stroke);
+  }
+
+  return stroke;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1160,55 +1226,9 @@ void ToonzVectorBrushTool::inputSetBusy(bool busy) {
   StrokeList strokes;
   strokes.reserve(m_tracks.size());
   for(TrackList::iterator i = m_tracks.begin(); i != m_tracks.end(); ++i) {
-    StrokeGenerator &track = *i;
-    
-    track.filterPoints();
     double error = 30.0/(1 + 0.5 * m_accuracy.getValue())*m_pixelSize;
-    TStroke *stroke = track.makeStroke(error);
-    bool isClickStamp = false;
-
-    // Promote only newly drawn point-like Trails, not ordinary brush dots,
-    // motion paths, Frame Range endpoints, or any nonzero-length drag.
-    if (m_trailCanStamp && !m_frameRange.getIndex() &&
-        stroke->getLength() == 0.0) {
-      std::vector<TThickPoint> points;
-      stroke->getControlPoints(points);
-      std::array<TThickPoint, 5> carrier;
-      if (TrailStamp::makeClickCarrier(points, carrier)) {
-        stroke->reshape(carrier.data(), int(carrier.size()));
-        // Snap can flag a stationary click as self-snapped. The carrier must
-        // remain open; closing it would remove its directional extent.
-        track.setLoop(false);
-        isClickStamp = true;
-      }
-    }
-
-    stroke->setStyle(m_styleId);
-    
-    TStroke::OutlineOptions &options = stroke->outlineOptions();
-    options.m_capStyle   = m_capStyle.getIndex();
-    options.m_joinStyle  = m_joinStyle.getIndex();
-    options.m_miterUpper = m_miterJoinLimit.getValue();
-    if (m_trailSelection.active) {
-      options.m_patternFrameOffset = m_trailSelection.offset;
-      options.m_patternFrameStep   = m_trailSelection.step;
-    }
-
-    if ( stroke->getControlPointCount() == 3
-      && stroke->getControlPoint(0) != stroke->getControlPoint(2) )
-                                        // gli stroke con solo 1 chunk vengono
-                                        // fatti dal tape tool...e devono venir
-                                        // riconosciuti come speciali di
-                                        // autoclose proprio dal fatto che
-                                        // hanno 1 solo chunk.
-      stroke->insertControlPoints(0.5);
-
-    // Keep the single-click carrier open even when Auto Close is enabled.
-    if (!isClickStamp) {
-      if ((!m_frameRange.getIndex() || autoCloseEnabled()) && track.getLoop())
-        stroke->setSelfLoop(true);
-      if (autoCloseEnabled()) closeOpenStroke(stroke);
-    }
+    TStroke *stroke = makeStrokeFromTrack(*i, error, true);
+    if (!stroke) continue;
 
     strokes.push_back(stroke);
   }
@@ -1327,6 +1347,8 @@ void ToonzVectorBrushTool::inputPaintTracks(const TTrackList &tracks) {
   if (tracks.empty()) return;
   if (m_inputmanager.state.isKeyPressed(TKey::shift)) m_bypassAutoClose = true;
 
+  const bool rasterizedVector =
+      isRasterizedVectorBrushTarget(getApplication());
   TRectD invalidateRect;
 
   size_t count = m_isPath ? 1 : tracks.size();
@@ -1343,7 +1365,9 @@ void ToonzVectorBrushTool::inputPaintTracks(const TTrackList &tracks) {
     while(track.pointsAdded) {
       const TTrackPoint &p = track.current();
       double t = computeThickness(p.pressure, m_thickness, m_pressure.getValue(), m_isPath);
-      gen.add(TThickPoint(p.position, t * Stage::inch / m_cameraDpi), 0);
+      gen.add(TThickPoint(p.position,
+                          cameraPixelLengthToStage(t, m_cameraDpi)),
+              0);
       --track.pointsAdded;
     }
     
@@ -1355,7 +1379,9 @@ void ToonzVectorBrushTool::inputPaintTracks(const TTrackList &tracks) {
     
     invalidateRect += gen.getLastModifiedRegion();
     if (!i) {
-      TPointD halfThick(m_maxThick * 0.5, m_maxThick * 0.5);
+      const double radius =
+          cameraPixelLengthToStage(m_maxThick * 0.5, m_cameraDpi);
+      TPointD halfThick(radius, radius);
       invalidateRect += TRectD(m_brushPos - halfThick, m_brushPos + halfThick);
       m_brushPos = m_mousePos = track.current().position;
       invalidateRect += TRectD(m_brushPos - halfThick, m_brushPos + halfThick);
@@ -1824,7 +1850,142 @@ void ToonzVectorBrushTool::snap(const TPointD &pos, bool snapEnabled, bool withS
 
 void ToonzVectorBrushTool::draw() {
   m_pixelSize = getPixelSize();
+  TTool::Application *app = getApplication();
+  const bool rasterizedVector = isRasterizedVectorBrushTarget(app);
+  const bool antialiasing =
+      !rasterizedVector || Preferences::instance()->getRasterizeAntialias();
+  m_inputmanager.drawPreviewAntialias = antialiasing;
   m_inputmanager.draw();
+
+  TVectorImageP image = getImage(false);
+  TPalette *palette = image ? image->getPalette() : nullptr;
+  if (!palette) {
+    TTool::Application *app = getApplication();
+    TPaletteHandle *paletteHandle = app ? app->getCurrentPalette() : nullptr;
+    if (paletteHandle) palette = paletteHandle->getPalette();
+  }
+  TVectorRenderData renderData(TVectorRenderData::ViewerSettings(), TAffine(),
+                               TRect(), palette);
+  renderData.m_antiAliasing = antialiasing;
+  TPointD cameraDpi;
+  if (rasterizedVector) {
+    TXsheet *xsh = getXsheet();
+    cameraDpi = xsh->getStageObjectTree()->getCurrentCamera()->getDpi();
+  }
+  const double error =
+      30.0 / (1.0 + 0.5 * m_accuracy.getValue()) * m_pixelSize;
+  // Rasterize the preview at camera DPI to match the final vector raster grid.
+  auto drawRasterizedTrack = [&](const TStroke *stroke) {
+    GLint drawMatrixMode = GL_MODELVIEW;
+    glGetIntegerv(GL_MATRIX_MODE, &drawMatrixMode);
+    const TRectD visibleBounds = tglGetBounds();
+    glMatrixMode(drawMatrixMode);
+    TRectD bbox = stroke->getBBox() * visibleBounds;
+    if (bbox.isEmpty()) return;
+
+    bbox = TVectorRasterizer::getPixelBounds(bbox, cameraDpi, 1);
+    const TDimension size = TVectorRasterizer::getRasterSize(bbox);
+    if (size.lx <= 0 || size.ly <= 0) return;
+
+    GLint maxTextureSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    if (size.lx > maxTextureSize || size.ly > maxTextureSize) {
+      qWarning("Vector brush preview exceeds the framebuffer texture limit.");
+      tglDraw(renderData, stroke);
+      return;
+    }
+
+    QOpenGLFramebufferObject *framebuffer =
+        TVectorRasterizer::getFramebuffer(size);
+    if (!framebuffer) {
+      tglDraw(renderData, stroke);
+      return;
+    }
+    GLint oldFramebuffer = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFramebuffer);
+    if (!framebuffer->bind()) {
+      qWarning("Unable to bind vector brush preview framebuffer.");
+      tglDraw(renderData, stroke);
+      return;
+    }
+
+    const TVectorRenderData rasterData =
+        TVectorRasterizer::makeProductionRenderData(
+            cameraDpi, palette, antialiasing,
+            Preferences::instance()->getShow0ThickLines());
+    TVectorRasterizer::renderToCurrentFramebuffer(bbox, size, [&]() {
+      tglDraw(rasterData, stroke);
+    });
+
+    framebuffer->release();
+    QOpenGLContext::currentContext()->functions()->glBindFramebuffer(
+        GL_FRAMEBUFFER, oldFramebuffer);
+
+    TPoint offset(static_cast<int>(bbox.x1) - size.lx / 2,
+                  static_cast<int>(bbox.y1) - size.ly / 2);
+    const TAffine rasterToStage =
+        TScale(Stage::inch / cameraDpi.x, Stage::inch / cameraDpi.y) *
+        TTranslation(convert(offset));
+    const double textureRight =
+        static_cast<double>(size.lx) / framebuffer->width();
+    const double textureTop =
+        static_cast<double>(size.ly) / framebuffer->height();
+    GLint oldDrawMatrixMode = GL_MODELVIEW;
+    glGetIntegerv(GL_MATRIX_MODE, &oldDrawMatrixMode);
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    tglMultMatrix(rasterToStage);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, framebuffer->texture());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glEnable(GL_BLEND);
+    // ProductionSettings writes premultiplied RGB into the framebuffer.
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4d(1.0, 1.0, 1.0, 1.0);
+    const double halfWidth = 0.5 * size.lx;
+    const double halfHeight = 0.5 * size.ly;
+    glBegin(GL_QUADS);
+    glTexCoord2d(0.0, 0.0);
+    glVertex2d(-halfWidth, -halfHeight);
+    glTexCoord2d(textureRight, 0.0);
+    glVertex2d(halfWidth, -halfHeight);
+    glTexCoord2d(textureRight, textureTop);
+    glVertex2d(halfWidth, halfHeight);
+    glTexCoord2d(0.0, textureTop);
+    glVertex2d(-halfWidth, halfHeight);
+    glEnd();
+    glPopMatrix();
+    glPopAttrib();
+    glMatrixMode(oldDrawMatrixMode);
+  };
+  auto drawTrack = [&](StrokeGenerator &source, bool isFinal) {
+    if (source.isEmpty()) return;
+
+    if (m_isPath || !palette || m_styleId <= 0 ||
+        !palette->getStyle(m_styleId)) {
+      source.drawAllFragments();
+      return;
+    }
+
+    TStroke *stroke = makeStrokeFromTrack(source, error, isFinal);
+    if (!stroke) return;
+
+    if (rasterizedVector)
+      drawRasterizedTrack(stroke);
+    else
+      tglDraw(renderData, stroke);
+    delete stroke;
+  };
+
+  glPushAttrib(GL_ALL_ATTRIB_BITS);
+  glLineWidth(1.0);
+  tglEnableLineSmooth(antialiasing, 1.0);
+  if (antialiasing) tglEnableBlending();
 
   for (TrackList::iterator i = m_rangeTracks.begin(); i != m_rangeTracks.end();
        ++i) {
@@ -1833,23 +1994,22 @@ void ToonzVectorBrushTool::draw() {
     TPointD offset2 = TPointD(-offset1.x, offset1.y);
     TPointD point   = i->getFirstPoint();
     glColor3d(1.0, 0.0, 0.0);
-    i->drawAllFragments();
+    drawTrack(*i, true);
     glColor3d(0.0, 0.6, 0.0);
     tglDrawSegment(point - offset1, point + offset1);
     tglDrawSegment(point - offset2, point + offset2);
   }
+  glPopAttrib();
 
-  /*--ショートカットでのツール切り替え時に赤点が描かれるのを防止する--*/
-  if (m_minThick == 0 && m_maxThick == 0 &&
-      !Preferences::instance()->getShow0ThickLines())
-    return;
-
-  // draw track
+  // Draw the in-progress stroke and snapping indicators.
+  glPushAttrib(GL_ALL_ATTRIB_BITS);
+  glLineWidth(1.0);
+  tglEnableLineSmooth(antialiasing, 1.0);
+  if (antialiasing) tglEnableBlending();
   tglColor(m_currentColor);
-  for(TrackList::iterator i = m_tracks.begin(); i != m_tracks.end(); ++i)
-    i->drawAllFragments();
+  for (TrackList::iterator i = m_tracks.begin(); i != m_tracks.end(); ++i)
+    drawTrack(*i, false);
   
-  // draw snapping
   double snapMarkRadius = 6.0 * m_pixelSize;
   if (m_snapped) {
     tglColor(TPixelD(0.1, 0.9, 0.1));
@@ -1859,8 +2019,14 @@ void ToonzVectorBrushTool::draw() {
     tglColor(TPixelD(0.9, 0.9, 0.1));
     tglDrawCircle(m_snapPointSelf, snapMarkRadius);
   }
+  glPopAttrib();
 
   if (getApplication()->getCurrentObject()->isSpline()) return;
+
+  /*--ショートカットでのツール切り替え時に赤点が描かれるのを防止する--*/
+  if (m_minThick == 0 && m_maxThick == 0 &&
+      !Preferences::instance()->getShow0ThickLines())
+    return;
 
   if (Preferences::instance()->isUseStrokeEndCursor())
     ToolUtils::drawCursor(m_viewer ,this, m_brushPos, ToolCursor::PenCursor);
@@ -1874,6 +2040,10 @@ void ToonzVectorBrushTool::draw() {
 
   // Draw the brush outline - change color when the Ink / Paint check is
   // activated
+  glPushAttrib(GL_ALL_ATTRIB_BITS);
+  glLineWidth(1.0);
+  tglEnableLineSmooth(antialiasing, 1.0);
+  if (antialiasing) tglEnableBlending();
   if ((ToonzCheck::instance()->getChecks() & ToonzCheck::eInk) ||
       (ToonzCheck::instance()->getChecks() & ToonzCheck::ePaint) ||
       (ToonzCheck::instance()->getChecks() & ToonzCheck::eInk1))
@@ -1882,8 +2052,11 @@ void ToonzVectorBrushTool::draw() {
   else
     glColor3d(1.0, 0.0, 0.0);
 
-  tglDrawCircle(m_brushPos, 0.5 * m_minThick * Stage::inch / m_cameraDpi);
-  tglDrawCircle(m_brushPos, 0.5 * m_maxThick * Stage::inch / m_cameraDpi);
+  tglDrawCircle(m_brushPos,
+                cameraPixelLengthToStage(0.5 * m_minThick, m_cameraDpi));
+  tglDrawCircle(m_brushPos,
+                cameraPixelLengthToStage(0.5 * m_maxThick, m_cameraDpi));
+  glPopAttrib();
 }
 
 //--------------------------------------------------------------------------------------------------------------
