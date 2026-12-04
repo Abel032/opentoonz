@@ -1450,7 +1450,10 @@ void SceneViewer::drawBuildVars() {
   // Clip rect
   if (!m_clipRect.isEmpty() && !m_draw3DMode) {
     m_actualClipRect = getActualClipRect(getViewMatrix());
-    m_actualClipRect += TPoint(width() * 0.5, height() * 0.5);
+    if (m_actualClipRect.isEmpty())
+      m_clipRect.empty();
+    else
+      m_actualClipRect += TPoint(width() * 0.5, height() * 0.5);
   }
 
   TTool *tool = app->getCurrentTool()->getTool();
@@ -1460,19 +1463,21 @@ void SceneViewer::drawBuildVars() {
 //-----------------------------------------------------------------------------
 
 void SceneViewer::drawEnableScissor() {
-  if (!m_clipRect.isEmpty() && !m_draw3DMode) {
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(m_actualClipRect.x0, m_actualClipRect.y0,
-              m_actualClipRect.getLx(), m_actualClipRect.getLy());
+  if (!m_draw3DMode) {
+    if (m_clipRect.isEmpty())
+      glDisable(GL_SCISSOR_TEST);
+    else {
+      glEnable(GL_SCISSOR_TEST);
+      glScissor(m_actualClipRect.x0, m_actualClipRect.y0,
+                m_actualClipRect.getLx(), m_actualClipRect.getLy());
+    }
   }
 }
 
 //-----------------------------------------------------------------------------
 
 void SceneViewer::drawDisableScissor() {
-  if (!m_clipRect.isEmpty() && !m_draw3DMode) {
-    glDisable(GL_SCISSOR_TEST);
-  }
+  if (!m_draw3DMode) glDisable(GL_SCISSOR_TEST);
   // clear the clipping rect
   m_clipRect.empty();
 }
@@ -2610,6 +2615,11 @@ void SceneViewer::GLInvalidateRect(const TRectD &rect) {
       TPointD topLeft     = tool->getMatrix() * m_guidedDrawingBBox.getP00();
       TPointD bottomRight = tool->getMatrix() * m_guidedDrawingBBox.getP11();
       m_clipRect += TRectD(topLeft, bottomRight);
+    }
+    if (getActualClipRect(getViewMatrix()).isEmpty()) {
+      // Fall back to a full redraw instead of using a zero-area scissor.
+      m_clipRect.empty();
+      m_guidedDrawingBBox.empty();
     }
   }
   update();
